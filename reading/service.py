@@ -12,6 +12,9 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from closing.history import init_closings, read_closing
 from closing.seal import seal_closing
+from credit import central as credit_central
+from credit import desk as credit_desk
+from credit.errors import CreditAccepted, CreditError
 from edition.catalog import get_current_release, init_catalog
 from edition.publisher import issue_edition
 from edition.readback import read_release
@@ -36,6 +39,7 @@ class UnknownRoute(ValueError):
 def _transaction(database, *, write):
     with closing(sqlite3.connect(database, isolation_level=None)) as db:
         db.execute('PRAGMA foreign_keys = ON')
+        db.execute('PRAGMA busy_timeout = 5000')
         with db:
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
             yield db
@@ -45,7 +49,9 @@ def initialize_storage(database):
     with _transaction(database, write=True) as db:
         for initialize in (init_score_intake, init_revisions, init_occurrences,
                            init_cues, init_proofs, init_catalog, init_sample_registry,
-                           init_sessions, init_tickets, init_actuals, init_closings):
+                           init_sessions, init_tickets, init_actuals, init_closings,
+                           credit_central.init_credit_storage,
+                           credit_desk.init_desk_storage):
             initialize(db)
 
 
@@ -64,14 +70,27 @@ def _id(value, prefix, field):
 
 
 class RehearsalApplication:
-    def __init__(self, database):
+    def __init__(self, database, seat=None):
+        if seat is not None and seat not in ('left', 'right'):
+            raise ValueError('invalid_seat')
         self.database = Path(database)
+        self.seat = seat
         initialize_storage(self.database)
         self.routes = {
             'edit': self._edit, 'mark': self._mark, 'issue_edition': self._edition,
             'read_ticket': self._ticket, 'report': self._report, 'close': self._close,
             'samples': self._samples,
         }
+        if seat is None:
+            # 总台：开组、裁决、核回与增强版 /close。
+            self.routes.update({
+                'credit-group': self._credit_group,
+                'credit-verdict': self._credit_verdict,
+                'credit-return': self._credit_return,
+            })
+        else:
+            # 签台只办理指定席位的 /credit-desk。
+            self.routes['credit-desk'] = self._credit_desk
 
     def dispatch(self, route, data):
         handler = self.routes.get(route)
@@ -161,9 +180,43 @@ class RehearsalApplication:
     def _close(self, db, data):
         if 'closing' in data:
             _fields(data, 'closing')
-            return read_closing(db, _id(data['closing'], 'C', 'closing')).view()
+            record = read_closing(db, _id(data['closing'], 'C', 'closing'))
+            view = record.view()
+            credits = credit_central.credits_for_closing(db, record.id)
+            if credits is not None:
+                view['credits'] = credits
+            return view
         _fields(data, 'session')
-        return seal_closing(db, data['session']).view()
+        session = data['session']
+        group = credit_central.get_group_for_session(db, session)
+        if group is not None:
+            signatures = credit_central.returned_signatures(db, group['id'])
+            missing = [seat for seat in ('left', 'right') if seat not in signatures]
+            if missing:
+                return CreditAccepted(202, {'missing': missing})
+            record = seal_closing(db, session)
+            credit_central.mark_group_closing(db, group['id'], record.id)
+            return record.view() | {'credits': {
+                'left': signatures['left'], 'right': signatures['right']}}
+        return seal_closing(db, session).view()
+
+    def _credit_group(self, db, data):
+        if 'group' in data and 'request_id' not in data:
+            return credit_central.read_group(db, data)
+        return credit_central.open_group(db, data)
+
+    def _credit_verdict(self, db, data):
+        if 'verdict' in data and 'request_id' not in data:
+            return credit_central.read_verdict(db, data)
+        return credit_central.issue_verdict(db, data)
+
+    def _credit_return(self, db, data):
+        if 'signature' in data:
+            return credit_central.receive_signature(db, data)
+        return credit_central.read_return(db, data)
+
+    def _credit_desk(self, db, data):
+        return credit_desk.handle_desk(db, data, self.seat)
 
     def _samples(self, db, data):
         _fields(data)
@@ -197,9 +250,14 @@ def make_server(application, port=0):
                 except (UnicodeError, ValueError) as exc:
                     raise ValueError('invalid_json') from exc
                 result = application.dispatch(self.path.removeprefix('/'), data)
-                status = 200
+                if isinstance(result, CreditAccepted):
+                    status, result = result.status, result.payload
+                else:
+                    status = 200
             except UnknownRoute as exc:
                 status, result = 404, {'error': str(exc)}
+            except CreditError as exc:
+                status, result = exc.status, {'error': exc.code}
             except ValueError as exc:
                 status, result = 400, {'error': str(exc)}
             body = json.dumps(result, ensure_ascii=True).encode('utf-8')
@@ -287,12 +345,14 @@ def main():
     serve = commands.add_parser('serve')
     serve.add_argument('--database', required=True)
     serve.add_argument('--port', type=int, default=8765)
+    serve.add_argument('--seat', choices=('left', 'right'), default=None,
+                       help='席端签台只办理指定席位的 /credit-desk')
     commands.add_parser('demo')
     args = parser.parse_args()
     if args.command == 'demo':
         print(json.dumps(run_demo(), ensure_ascii=False, indent=2))
         return
-    with make_server(RehearsalApplication(args.database), args.port) as server:
+    with make_server(RehearsalApplication(args.database, seat=args.seat), args.port) as server:
         print(f'http://127.0.0.1:{server.server_port}', flush=True)
         try:
             server.serve_forever()
