@@ -1,0 +1,14 @@
+{
+  "name": "青榆社区合唱团晚排",
+  "beats": [
+    {"source": 10, "lyric": "A"},
+    {"source": 20, "lyric": "B"},
+    {"source": 30, "lyric": "C"},
+    {"source": 40, "lyric": "E"}
+  ],
+  "repeats": [{"start": 20, "end": 30, "passes": 2}],
+  "splits": [{"card": 1, "after": 10}, {"card": 2, "after": 20}, {"card": 3, "after": 30}],
+  "cue": {"start_source": 20, "end_source": 30, "pass_no": 1, "text": "换气"},
+  "merge_card": 2,
+  "insertion": {"after": 20, "beat": {"source": 50, "lyric": "D"}}
+}
